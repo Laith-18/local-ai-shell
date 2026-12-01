@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.2.0 (1 Dec 2026): ask about images
+
+- **`/image <path> [question]`** sends a PNG, JPEG or WebP to the local model through Ollama's `images` field and streams a plain-English answer. With no question it describes the image.
+- **Private by design:** the image goes only to `OLLAMA_URL` (localhost by default), is never written to the history log, and isn't kept in the conversation; only the text answer is, so text follow-ups still have context.
+- **Never runs commands:** image questions skip the command pipeline entirely.
+- Paths can be quoted, backslash-escaped or `file://` URLs, as file managers paste them. Files are checked by their bytes, not the extension, and capped at 20 MB.
+- Checks the model's capabilities with `/api/show` first; if it has no `vision`, it says how to pull one. `AI_SHELL_VISION_MODEL` picks a separate vision model, which is unloaded after each answer so it doesn't sit in VRAM next to the chat model.
+- 26 new tests, including an end-to-end run against a fake Ollama.
+
 ## v2.1.0 (18 Nov 2026): Debian and Ubuntu
 
 - **Debian-family support** in the same codebase: ai-shell reads `/etc/os-release` and picks Fedora rules (Fedora, Nobara, Bazzite, RHEL) or apt rules (Debian, Ubuntu, Linux Mint, Pop!_OS). `AI_SHELL_DISTRO=fedora|debian` overrides it. Other distros fall back to the Fedora rules.
