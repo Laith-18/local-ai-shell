@@ -13,7 +13,7 @@ Usage:
   ai "how much storage do i have"     one-shot
   ai --no-banner                      interactive mode, no welcome screen
 
-In interactive mode: /help, /learned, /unlearn, /forget, /raw, /stats, clear, exit.
+In interactive mode: /help, /image, /learned, /unlearn, /forget, /raw, /stats, clear, exit.
 Standard library only, so it runs with the system Python and no pip installs.
 The distro's rules (package manager, known-good commands) are picked from /etc/os-release;
 set AI_SHELL_DISTRO=fedora or debian to override.
@@ -49,7 +49,7 @@ except ImportError:
     readline = None
 
 # ----------------------------------------------------------------- settings --
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 DEFAULT_MODEL = os.environ.get("AI_SHELL_MODEL", "qwen3.5:4b")
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "ai-shell"
@@ -67,6 +67,8 @@ MAX_MEMORIES = 40
 OUTPUT_PREVIEW_LINES = 15    # lines of raw output shown for read-only commands
 SUMMARY_INPUT_CHARS = 4000   # how much command output the model gets to read
 HISTORY_MESSAGES = 10        # remembered messages for follow-up questions
+VISION_MODEL = os.environ.get("AI_SHELL_VISION_MODEL")  # model for /image; defaults to the chat model
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 NUM_CTX = int(os.environ.get("AI_SHELL_NUM_CTX", "8192"))  # context window; Ollama's default is smaller
 THINK_MODES = ("off", "auto", "on")
 DEFAULT_THINK = os.environ.get("AI_SHELL_THINK", "on")
@@ -684,6 +686,134 @@ def unload(model):
         return False
 
 
+def model_capabilities(model):
+    """The model's capabilities from /api/show (e.g. {"completion", "vision"}), or None if unknown."""
+    try:
+        with _post("/api/show", {"model": model}, timeout=10) as resp:
+            caps = json.load(resp).get("capabilities")
+    except Exception:  # noqa: BLE001
+        return None
+    return set(caps) if isinstance(caps, list) else None
+
+
+# ----------------------------------------------------------------- images -----
+IMAGE_SIGNATURES = ((b"\x89PNG\r\n\x1a\n", "PNG"), (b"\xff\xd8\xff", "JPEG"))
+
+
+def image_kind(head):
+    """'PNG', 'JPEG' or 'WebP' from a file's first bytes, or None."""
+    for magic, kind in IMAGE_SIGNATURES:
+        if head.startswith(magic):
+            return kind
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "WebP"
+    return None
+
+
+def parse_image_request(text):
+    """Split '/image' arguments into (path, question).
+
+    The path may be quoted or backslash-escaped, as a file manager pastes it
+    ('/image "~/My Pictures/a.png" what is this?'). A file:// prefix is dropped.
+    Returns (None, "") when no path was given.
+    """
+    text = text.strip()
+    if not text:
+        return None, ""
+    try:
+        lexer = shlex.shlex(text, posix=True)
+        lexer.whitespace_split = True
+        path = next(iter(lexer))
+        rest = lexer.instream.read().strip()
+    except (ValueError, StopIteration):
+        path, _, rest = text.partition(" ")
+    if path.startswith("file://"):
+        path = urllib.request.url2pathname(path[len("file://"):])
+    return path, rest
+
+
+def load_image(path):
+    """Read an image file for Ollama. Returns (base64 string, None) or (None, error message)."""
+    import base64
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return None, f"No such file: {p}"
+    size = p.stat().st_size
+    if size > MAX_IMAGE_BYTES:
+        return None, f"{p.name} is {size / 1e6:.0f} MB; the limit is {MAX_IMAGE_BYTES // 1024 // 1024} MB."
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        return None, f"Couldn't read {p}: {e.strerror}"
+    if not image_kind(data[:16]):
+        return None, f"{p.name} isn't a PNG, JPEG or WebP image."
+    return base64.b64encode(data).decode(), None
+
+
+IMAGE_PROMPT = """You are looking at an image the user has shared from their own computer.
+Answer their question about it in plain English, briefly and accurately. Only describe what is actually visible;
+if something is unclear or unreadable, say so rather than guessing. If the image shows an error message
+or terminal output, read the text exactly and explain what it means."""
+
+
+def ask_about_image(session, args):
+    """/image <path> [question]: ask the model about a picture. Never runs a command."""
+    path, question = parse_image_request(args)
+    if not path:
+        print(paint("  Usage: /image <path> [question]   e.g. /image ~/Pictures/error.png what does this mean?", DIM))
+        return
+    image, error = load_image(path)
+    if error:
+        print(paint(f"  {error}", RED))
+        return
+    model = VISION_MODEL or session.model
+    caps = model_capabilities(model)
+    if caps is not None and "vision" not in caps:
+        cant = paint("can't see images.", RED)
+        print(f"  {paint(model, CYAN)} {cant} Pull one that can and point ai-shell at it:")
+        print(paint("    ollama pull qwen2.5vl:3b && export AI_SHELL_VISION_MODEL=qwen2.5vl:3b", DIM))
+        return
+    question = question or "Describe this image."
+    messages = [{"role": "system", "content": IMAGE_PROMPT},
+                {"role": "user", "content": question, "images": [image]}]
+    start = time.monotonic()
+    spinner = Spinner("looking at the image").start()
+    final, text, out = {}, "", Streamer()
+    try:
+        for piece, done in chat_stream(model, messages, session.keep_alive, MAX_REPLY_TOKENS):
+            final = done or final
+            text += piece
+            if text.strip():
+                spinner.stop()
+                out.write(piece)
+    except KeyboardInterrupt:
+        spinner.stop()
+        print(paint("\n  Stopped.", DIM))
+        return
+    except urllib.error.URLError as e:
+        spinner.stop()
+        offline_message(e)
+        return
+    except (OllamaError, OSError, ValueError) as e:
+        spinner.stop()
+        print(f"\n  {paint('The model returned an error:', RED)} {e}")
+        return
+    finally:
+        spinner.stop()
+    if model == session.model:
+        session.used_model = True
+    else:
+        unload(model)  # free the GPU for the chat model (and games) straight away
+    out.end()
+    if not out.started:
+        print(paint("\n  (no reply — try asking a different way)", DIM))
+    footer(time.monotonic() - start, (final.get("load_duration") or 0) / 1e9, final)
+    # Keep the answer (not the image) so text follow-ups like "what does that error mean?" have context.
+    session.remember(f"[about the image {Path(path).name}] {question}", text.strip())
+    log({"model": model, "request": f"/image {Path(path).name} {question}", "decision": "image"})
+
+
 # --------------------------------------------------------------- display -----
 class Spinner:
     """A tiny status spinner. Redraws 10x a second, so the CPU cost is nil."""
@@ -1067,7 +1197,7 @@ def banner(model):
     print_stats(model)
     tips = " · ".join(f"“{t}”" for t in random.sample(EXAMPLES, 3))
     print(f"\n  {paint('Try', DIM)}      {tips}")
-    print(f"  {paint('Commands', DIM)} /help · /learned · /think · /facts · clear · exit")
+    print(f"  {paint('Commands', DIM)} /help · /image · /learned · /think · /facts · clear · exit")
 
 
 HELP = """
@@ -1092,6 +1222,7 @@ HELP = """
   /forget     forget this conversation          /raw           show or hide raw output
   /think      on · auto · off (on by default: reasons first, up to a budget, then answers directly)
   /facts      show what I know about this machine
+  /image <path> [question]   ask about a picture (stays on this machine; never runs commands)
   /stats      show the system stats again       exit           quit and free the GPU
 """
 
@@ -1987,6 +2118,11 @@ def interactive(session, show_banner):
                 show_memories()
             elif command.startswith("/unlearn"):
                 unlearn(command[len("/unlearn"):].strip())
+            elif command == "/image" or command.startswith("/image "):
+                try:
+                    ask_about_image(session, request[len("/image"):])
+                except KeyboardInterrupt:
+                    print(paint("\n  Stopped.", DIM))
             elif command.startswith("/remember "):
                 add_memory(request[len("/remember "):])
             elif command == "/stats":

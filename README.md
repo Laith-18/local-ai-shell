@@ -37,6 +37,7 @@ ai› how much storage do i have
 - **Checks commands around the model:** programs that don't exist are never run, a wrong option gets one retry with the program's real `--help`, `sudo` is dropped where it can't work (`systemctl --user`) or isn't needed (package searches), wrong-case paths are fixed, and a command inside an answer is offered with "Run that command?".
 - **Guards against small-model failure modes:** token cap and runaway detection, no keyboard input for auto-run commands, and a rule against guessing facts about the machine.
 - **Multi-line paste** (an `nvidia-smi` table, say) arrives as one question.
+- **Ask about images.** `/image ~/Pictures/error.png what does this mean?` sends a PNG, JPEG or WebP to the local model and answers in plain English. The image goes only to Ollama on this machine, is never logged, and this path never runs a command. Quoted paths and paths pasted from a file manager work. If the chat model can't see images, set `AI_SHELL_VISION_MODEL` to one that can; it's unloaded straight after so the GPU stays free.
 - Streaming replies, a welcome screen with live system stats, and speed and load time shown under every answer.
 - Single Python file, standard library only.
 - **Tested and evaluated.** ~500 pytest cases (safety classifier, parsing, Ctrl+C handling, the checks around the model, eval harness) run in CI on Python 3.11–3.14, plus an automated eval harness for comparing models and prompts on 87 tasks (88 for Debian). See [Testing & evaluation](#testing--evaluation).
@@ -231,8 +232,8 @@ ln -sf ~/projects/local-ai-shell/ai-shell.py ~/.local/bin/ai
 ai
 ```
 
-Inside `ai`: `/help`, `/learned`, `/unlearn <n>`, `/forget`, `/raw`, `/think off|auto|on`, `/facts`, `/stats`, `clear`, `exit`.
-Use a different model with `ai --model <name>` or `AI_SHELL_MODEL`. Other settings: `AI_SHELL_THINK`, `AI_SHELL_THINK_BUDGET` (default 1000), `AI_SHELL_NUM_CTX` (default 8192), `AI_SHELL_DISTRO` (`fedora` or `debian`, normally detected).
+Inside `ai`: `/help`, `/image <path> [question]`, `/learned`, `/unlearn <n>`, `/forget`, `/raw`, `/think off|auto|on`, `/facts`, `/stats`, `clear`, `exit`.
+Use a different model with `ai --model <name>` or `AI_SHELL_MODEL`. Other settings: `AI_SHELL_THINK`, `AI_SHELL_THINK_BUDGET` (default 1000), `AI_SHELL_NUM_CTX` (default 8192), `AI_SHELL_DISTRO` (`fedora` or `debian`, normally detected), `AI_SHELL_VISION_MODEL` (model for `/image`; defaults to the chat model).
 
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
